@@ -2,7 +2,7 @@ module github.com/cloudfoundry/bosh-gdc-cpi-release
 
 // `version` and `sdks` for `go_download_sdk` needs to be synced with the Go minor version here
 // LINT.IfChange
-go 1.26.11
+go 1.26.12
 
 // LINT.ThenChange(/build/external/go_sdk.bzl:go_sdk)
 
@@ -20,7 +20,7 @@ require (
 	github.com/prometheus/common v0.65.0 // indirect
 	github.com/spf13/pflag v1.0.7 // indirect
 	golang.org/x/crypto v0.60.0 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/term v0.48.0 // indirect
 	gomodules.xyz/jsonpatch/v2 v2.5.0 // indirect
