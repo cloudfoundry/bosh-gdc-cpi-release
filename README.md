@@ -137,7 +137,7 @@ make vuln-scan VULN_FAIL_ON_FIXABLE=false   # report only
 
 **Release gate.** Stage 2 of the release pipeline runs the same scan via `scripts/release-cpi.sh --stage candidate` with `VULN_FAIL_ON_FIXABLE=true` (default): a candidate whose binary carries a vulnerability with a published fix **fails the build** with the required upgrades printed (`upgrade: stdlib -> v1.26.9, golang.org/x/net -> v0.62.0, …`). Use `--allow-fixable-vulns` / `VULN_FAIL_ON_FIXABLE=false` only as a conscious, temporary override. Findings without an upstream fix never block a release but appear in the report attached to the GitHub Release and uploaded to `gs://…/vulnerability-reports/cpi/<VERSION>.md`.
 
-> **Keep the toolchain current.** Most historical findings were Go standard-library CVEs caused by building with an outdated patch release. The `go` directive in `go.mod` pins the exact toolchain (e.g. `go 1.26.10`); bump it (and `GO_VERSION` in the [`Makefile`](Makefile)) whenever a new Go patch release ships.
+> **Keep the toolchain current.** Most historical findings were Go standard-library CVEs caused by building with an outdated patch release. The `go` directive in `go.mod` pins the exact toolchain (e.g. `go 1.26.10`) and is the single source of truth: the [`Makefile`](Makefile), CI workflows, and release pipeline all read it from there. Bump it whenever a new Go patch release ships.
 
 ### 6. Clean Artifacts
 

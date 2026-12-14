@@ -1,10 +1,8 @@
 module github.com/cloudfoundry/bosh-gdc-cpi-release
 
-// `version` and `sdks` for `go_download_sdk` needs to be synced with the Go minor version here
-// LINT.IfChange
+// The Makefile, CI workflows, and release pipeline all read the Go toolchain
+// version from this directive; bump it whenever a new Go patch release ships.
 go 1.26.12
-
-// LINT.ThenChange(/build/external/go_sdk.bzl:go_sdk)
 
 require (
 	github.com/aws/aws-sdk-go v1.55.5
