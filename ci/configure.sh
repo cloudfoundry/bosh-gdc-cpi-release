@@ -22,7 +22,6 @@ CI_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${CI_DIR}/utils.sh"
 
 GCP_PROJECT="cfbosh-cicd"
-CICD_SA_KEY_PATH="gs://cfbosh-cicd/cicd_sa_keys/cfbosh-cicd-sa/cfbosh-cicd-sa-key.json"
 
 WORK_DIR="${CI_DIR}/pipeline"
 BASE_MANIFEST="${WORK_DIR}/base.yml"
@@ -130,19 +129,6 @@ main() {
   fi
   gcloud container clusters get-credentials cfbosh --region us-east1 --project "${GCP_PROJECT}" --quiet >/dev/null 2>&1
 
-  # Download `cfbosh-cicd-sa` key silently
-  gcloud storage cp "${CICD_SA_KEY_PATH}" cfbosh-cicd-sa-key.json --quiet >/dev/null 2>&1
-  chmod 600 cfbosh-cicd-sa-key.json
-  if [[ "${GITHUB_ACTIONS:-}" == "true" && -s cfbosh-cicd-sa-key.json ]]; then
-    while IFS= read -r kline; do
-      kline="${kline#"${kline%%[![:space:]]*}"}"
-      kline="${kline%"${kline##*[![:space:]]}"}"
-      if [[ -n "${kline}" && "${kline}" != "{" && "${kline}" != "}" ]]; then
-        echo "::add-mask::${kline}"
-      fi
-    done < <(jq -r '(.private_key // empty), (.private_key_id // empty), (.client_id // empty), (.client_email // empty)' cfbosh-cicd-sa-key.json 2>/dev/null || true)
-  fi
-
   # Use BOSH CLI as the yaml rendering engine to get the manifests (manifest.yml and configs.yml) for installing pipeline on Concourse cluster
   bosh int "${BASE_MANIFEST}" \
     -o jobs_skeleton.yml \
@@ -160,7 +146,6 @@ main() {
     --var org="${GDC_ORG}" \
     --var console_url="${GDC_CONSOLE_URL}" \
     --var stemcell_version="${STEMCELL_VERSION:-}" \
-    --var-file cicd_sa_key_json=cfbosh-cicd-sa-key.json \
     --var-file stemcell_script="${CI_DIR}/stemcell.sh" >configs.yml
 
   connect_to_concourse_cluster
@@ -171,8 +156,8 @@ main() {
 
 cleanup() {
   cd "${WORK_DIR}"
-  # Clean up manifest.yml configs.yml cfbosh-cicd-sa-key.json generated during the script execution
-  rm -rf manifest.yml configs.yml cfbosh-cicd-sa-key.json local_user_credentials.yaml
+  # Clean up manifest.yml and configs.yml generated during the script execution
+  rm -rf manifest.yml configs.yml local_user_credentials.yaml
   cd -
 
   # Kill the port-forward process
