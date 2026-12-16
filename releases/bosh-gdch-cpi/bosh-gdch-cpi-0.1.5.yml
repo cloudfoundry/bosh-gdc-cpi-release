@@ -1,0 +1,21 @@
+name: bosh-gdch-cpi
+version: 0.1.5
+commit_hash: 24774d3
+uncommitted_changes: false
+jobs:
+- name: gdch_cpi
+  version: 29a4a0a2963542f4e071e64184f427af139a895fc8c6ea9b17d4fbe042cf5eee
+  fingerprint: 29a4a0a2963542f4e071e64184f427af139a895fc8c6ea9b17d4fbe042cf5eee
+  sha1: sha256:f96c0ebda0d0ec2df09c688324b73f1e90cf73a8283a5dde2cde266f16b3f1d2
+  packages:
+  - bosh-gdch-cpi
+packages:
+- name: bosh-gdch-cpi
+  version: 1419cbd3eae98347c268a0f2ee832195884caf2dcbbc0aca0939504e4a32994a
+  fingerprint: 1419cbd3eae98347c268a0f2ee832195884caf2dcbbc0aca0939504e4a32994a
+  sha1: sha256:d679a9001ba1ac49d25695b172ee477b3e31bf6528a40d46072b4eb73dd73508
+  dependencies: []
+license:
+  version: c2e8256a896040ecb900d1865cd117d562f1779964a4bfb50f47d5be69f7fb1d
+  fingerprint: c2e8256a896040ecb900d1865cd117d562f1779964a4bfb50f47d5be69f7fb1d
+  sha1: sha256:eea757c3b39a68cc4f73e4207eb3a145ddc1f80468a990fd68604875e67f4e65
