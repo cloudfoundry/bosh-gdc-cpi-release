@@ -209,7 +209,7 @@ jobs:
           set -euo pipefail
           source ./ci/stemcell.sh
           resolve_latest_stemcell_version
-          STEMCELL_URL="https://storage.googleapis.com/bosh-core-stemcells/${STEMCELL_VERSION}/bosh-stemcell-${STEMCELL_VERSION}-gdch-kvm-ubuntu-noble.tgz"
+          STEMCELL_URL="$(resolve_published_stemcell_url "${STEMCELL_VERSION}")"
           echo "[INFO] Verifying published GDC stemcell ${STEMCELL_VERSION} at ${STEMCELL_URL}..."
           curl -fsSI "${STEMCELL_URL}" >/dev/null
           echo "stemcell_version=${STEMCELL_VERSION}" >> "${GITHUB_OUTPUT}"

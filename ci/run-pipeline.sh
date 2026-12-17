@@ -65,7 +65,7 @@ Options:
                            none | start-deployments | bosh-bootstrap | bosh-deployment | promote-candidate
                            (default: promote-candidate)
   --cpi-version <version>  Candidate CPI release version in gs://cfbosh-cicd/cpi_releases/
-  --stemcell-version <ver> Published GDC Ubuntu Noble stemcell version on bosh.io (gs://bosh-core-stemcells/<ver>/)
+  --stemcell-version <ver> Published GDC Ubuntu Noble stemcell version on bosh.io (gs://bosh-core-stemcells/)
                            (default: auto-resolved latest published version)
   --status-file <path>     Output JSON file for Concourse execution metadata
   --max-wait-minutes <min> Maximum minutes to monitor before cleanly handing off with status=in_progress
@@ -313,8 +313,9 @@ trigger_and_monitor_pipeline() {
   fi
 
   if [[ -n "${STEMCELL_VERSION}" ]]; then
-    local stemcell_url="https://storage.googleapis.com/bosh-core-stemcells/${STEMCELL_VERSION}/bosh-stemcell-${STEMCELL_VERSION}-gdch-kvm-ubuntu-noble.tgz"
-    echo "[INFO] Verifying published GDC stemcell artifact in gs://bosh-core-stemcells/${STEMCELL_VERSION}/bosh-stemcell-${STEMCELL_VERSION}-gdch-kvm-ubuntu-noble.tgz..."
+    local stemcell_url=""
+    stemcell_url="$(resolve_published_stemcell_url "${STEMCELL_VERSION}")"
+    echo "[INFO] Verifying published GDC stemcell ${STEMCELL_VERSION} at ${stemcell_url}..."
     curl -fsSI "${stemcell_url}" >/dev/null
   fi
 
