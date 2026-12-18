@@ -251,7 +251,7 @@ The release versioning and artifact verification architecture follows [Semantic 
 
 ### Artifacts Produced by the Release Pipeline
 
-Each run of the `CFBOSH GDC CPI Release pipeline` produces and verifies the following CPI release artifacts, and validates them in Concourse against the latest official GDC Ubuntu Noble stemcell (`bosh-stemcell-<version>-gdch-kvm-ubuntu-noble.tgz`, git tag `ubuntu-noble/v<version>`) published on [`bosh.io`](https://bosh.io/stemcells/bosh-gdch-kvm-ubuntu-noble) (`gs://bosh-core-stemcells/<version>/`) from [`cloudfoundry/bosh-linux-stemcell-builder`](https://github.com/cloudfoundry/bosh-linux-stemcell-builder) (`ubuntu-noble` branch):
+Each run of the `CFBOSH GDC CPI Release pipeline` produces and verifies the following CPI release artifacts, and validates them in Concourse against the latest official GDC Ubuntu Noble stemcell (`bosh-stemcell-<version>-gdch-kvm-ubuntu-noble.tgz`, git tag `ubuntu-noble/v<version>`) published on [`bosh.io`](https://bosh.io/stemcells/bosh-gdch-kvm-ubuntu-noble) (`gs://bosh-core-stemcells/`, resolved via the `bosh.io` API) from [`cloudfoundry/bosh-linux-stemcell-builder`](https://github.com/cloudfoundry/bosh-linux-stemcell-builder) (`ubuntu-noble` branch):
 
 | Artifact | Location / Destination | Description |
 | :--- | :--- | :--- |

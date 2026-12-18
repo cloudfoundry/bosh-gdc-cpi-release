@@ -15,22 +15,34 @@
 
 # Shared helper functions for discovering and downloading official published GDC
 # Ubuntu Noble stemcells from bosh.io (gs://bosh-core-stemcells/).
+# Supports both legacy (<version>/<filename>) and line-first
+# (<line>/<version>/<filename>, per cloudfoundry/community#1732) object paths.
 
 STEMCELL_NAME="bosh-gdch-kvm-ubuntu-noble"
+STEMCELL_LINE="ubuntu-noble"
 STEMCELL_BOSH_IO_API_URL="https://bosh.io/api/v1/stemcells/${STEMCELL_NAME}"
 STEMCELL_BUCKET="bosh-core-stemcells"
-STEMCELL_GCS_API_URL="https://storage.googleapis.com/storage/v1/b/${STEMCELL_BUCKET}/o?matchGlob=*/bosh-stemcell-*-gdch-kvm-ubuntu-noble.tgz&maxResults=1000"
+STEMCELL_GCS_API_URL="https://storage.googleapis.com/storage/v1/b/${STEMCELL_BUCKET}/o?matchGlob=**/bosh-stemcell-*-gdch-kvm-ubuntu-noble.tgz&maxResults=1000"
 STEMCELL_BASE_URL="https://storage.googleapis.com/${STEMCELL_BUCKET}"
+
+parse_published_stemcell_version() {
+  local obj="$1"
+  if [[ "${obj}" =~ ^(${STEMCELL_LINE}/)?([0-9]+\.[0-9]+)/bosh-stemcell-([0-9]+\.[0-9]+)-gdch-kvm-ubuntu-noble\.tgz$ ]] && [[ "${BASH_REMATCH[2]}" == "${BASH_REMATCH[3]}" ]]; then
+    printf '%s\n' "${BASH_REMATCH[2]}"
+    return 0
+  fi
+  return 1
+}
 
 resolve_published_stemcell_versions() {
   local versions=""
   versions="$(curl -fsSL --retry 3 "${STEMCELL_BOSH_IO_API_URL}" 2>/dev/null |
     jq -r --arg name "${STEMCELL_NAME}" '.[]? | select(.name == $name) | .version // empty | select(test("^[0-9]+\\.[0-9]+$"))' 2>/dev/null |
-    sort -V || true)"
+    sort -u -V || true)"
   if [[ -z "${versions}" ]]; then
     versions="$(curl -fsSL --retry 3 "${STEMCELL_GCS_API_URL}" 2>/dev/null |
-      jq -r '.items[]?.name // empty | capture("^(?<v>[0-9]+\\.[0-9]+)/bosh-stemcell-(?<v2>[0-9]+\\.[0-9]+)-gdch-kvm-ubuntu-noble\\.tgz$") | select(.v == .v2) | .v' 2>/dev/null |
-      sort -V || true)"
+      jq -r --arg line "${STEMCELL_LINE}" '.items[]?.name // empty | capture("^(?:" + $line + "/)?(?<v>[0-9]+\\.[0-9]+)/bosh-stemcell-(?<v2>[0-9]+\\.[0-9]+)-gdch-kvm-ubuntu-noble\\.tgz$") | select(.v == .v2) | .v' 2>/dev/null |
+      sort -u -V || true)"
   fi
   printf '%s\n' "${versions}" | sed '/^$/d'
 }
@@ -42,11 +54,53 @@ resolve_published_stemcell_sha256() {
     head -n 1 || true
 }
 
+resolve_published_stemcell_object() {
+  local version="$1"
+  if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    return 1
+  fi
+
+  local api_url=""
+  api_url="$(curl -fsSL --retry 3 "${STEMCELL_BOSH_IO_API_URL}" 2>/dev/null |
+    jq -r --arg name "${STEMCELL_NAME}" --arg ver "${version}" '.[]? | select(.name == $name and .version == $ver) | .regular.url // empty' 2>/dev/null |
+    head -n 1 || true)"
+  if [[ "${api_url}" == "${STEMCELL_BASE_URL}/"* ]]; then
+    local api_obj="${api_url#"${STEMCELL_BASE_URL}/"}"
+    local parsed_ver=""
+    if parsed_ver="$(parse_published_stemcell_version "${api_obj}")" && [[ "${parsed_ver}" == "${version}" ]]; then
+      printf '%s\n' "${api_obj}"
+      return 0
+    fi
+  fi
+
+  local candidate=""
+  for candidate in \
+    "${STEMCELL_LINE}/${version}/bosh-stemcell-${version}-gdch-kvm-ubuntu-noble.tgz" \
+    "${version}/bosh-stemcell-${version}-gdch-kvm-ubuntu-noble.tgz"; do
+    if curl -fsSI --retry 3 "${STEMCELL_BASE_URL}/${candidate}" >/dev/null 2>&1; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+resolve_published_stemcell_url() {
+  local version="$1"
+  local obj=""
+  if ! obj="$(resolve_published_stemcell_object "${version}")"; then
+    echo "[ERROR] Unable to resolve published GDC Ubuntu Noble stemcell ${version} from bosh.io or gs://${STEMCELL_BUCKET}/." >&2
+    return 1
+  fi
+  printf '%s/%s\n' "${STEMCELL_BASE_URL}" "${obj}"
+}
+
 resolve_latest_stemcell_object() {
   local latest_ver=""
   latest_ver="$(resolve_published_stemcell_versions | tail -n 1)"
   if [[ -n "${latest_ver}" ]]; then
-    printf '%s/bosh-stemcell-%s-gdch-kvm-ubuntu-noble.tgz\n' "${latest_ver}" "${latest_ver}"
+    resolve_published_stemcell_object "${latest_ver}"
   fi
 }
 
@@ -82,17 +136,20 @@ download_noble_stemcell() {
       echo "[WARN] Ignoring non-published stemcell URI '${recorded_uri}' in ${url_file}; resolving published release from bosh.io instead."
     fi
   fi
-  if [[ -z "${noble_stemcell_obj}" && -n "${STEMCELL_VERSION:-}" && "${STEMCELL_VERSION}" != "latest" ]]; then
-    noble_stemcell_obj="${STEMCELL_VERSION}/bosh-stemcell-${STEMCELL_VERSION}-gdch-kvm-ubuntu-noble.tgz"
-  fi
   if [[ -z "${noble_stemcell_obj}" ]]; then
-    noble_stemcell_obj="$(resolve_latest_stemcell_object)"
+    if [[ -n "${STEMCELL_VERSION:-}" && "${STEMCELL_VERSION}" != "latest" ]]; then
+      if ! noble_stemcell_obj="$(resolve_published_stemcell_object "${STEMCELL_VERSION}")"; then
+        echo "[ERROR] Failed to resolve pinned GDC Ubuntu Noble stemcell version '${STEMCELL_VERSION}' from bosh.io or gs://${STEMCELL_BUCKET}/." >&2
+        exit 1
+      fi
+    else
+      noble_stemcell_obj="$(resolve_latest_stemcell_object || true)"
+    fi
   fi
-  if [[ ! "${noble_stemcell_obj}" =~ ^([0-9]+\.[0-9]+)/bosh-stemcell-([0-9]+\.[0-9]+)-gdch-kvm-ubuntu-noble\.tgz$ ]] || [[ "${BASH_REMATCH[1]}" != "${BASH_REMATCH[2]}" ]]; then
+  if ! stemcell_ver="$(parse_published_stemcell_version "${noble_stemcell_obj}")"; then
     echo "[ERROR] Failed to resolve a valid published GDC Ubuntu Noble stemcell in gs://${STEMCELL_BUCKET}/ (got '${noble_stemcell_obj}')." >&2
     exit 1
   fi
-  stemcell_ver="${BASH_REMATCH[1]}"
 
   noble_stemcell_tarball="$(basename "${noble_stemcell_obj}")"
   echo "[INFO] Downloading published GDC Ubuntu Noble stemcell ${noble_stemcell_tarball} from gs://${STEMCELL_BUCKET}/${noble_stemcell_obj}..."
