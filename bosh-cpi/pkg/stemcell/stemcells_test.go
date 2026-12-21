@@ -545,20 +545,158 @@ func TestUploadToImageBucket_Succeed(t *testing.T) {
 	}
 	stemcells := NewStemcells(c, projectID, defaultStorage, ic, uuidGen, logger, &test.Timeout)
 
-	var props Property
-	if err := defaultStemcellCloudProps.As(&props); err != nil {
-		t.Fatalf("failed to parse stemcell properties: %v", err)
-	}
-
-	gotImageObjectName, err := stemcells.uploadImageToBucket(defaultImagePath, props)
+	gotImageObjectName, err := stemcells.uploadImageToBucket(defaultImagePath, defaultStemcellID.AsString())
 	if err != nil {
 		t.Fatalf("got unexpected error: %v", err)
 	}
 
-	expectedImageObjectName := fmt.Sprintf("stemcell-raw-image-%s", defaultVersion)
+	expectedImageObjectName := defaultStemcellID.AsString()
 	if gotImageObjectName != expectedImageObjectName {
 		t.Fatalf("got image object %q, expected %q", gotImageObjectName, expectedImageObjectName)
 	}
+}
+
+func TestCreateStemcell_UsesUniqueScratchObjectAndCleansUpOnSuccess(t *testing.T) {
+	rec1 := &recordingStorage{}
+	c1 := test.FakeClient()
+	stemcells1 := NewStemcells(c1, projectID, rec1, &mockImageService{}, &staticUUIDGenerator{}, logger, &test.Timeout)
+	stemcells1.ignoreConflict = true
+
+	cid1, err := stemcells1.CreateStemcell(defaultImagePath, defaultStemcellCloudProps)
+	if err != nil {
+		t.Fatalf("first CreateStemcell got unexpected error: %v", err)
+	}
+
+	rec2 := &recordingStorage{}
+	c2 := test.FakeClient()
+	stemcells2 := NewStemcells(c2, projectID, rec2, &mockImageService{}, &staticUUIDGenerator2{}, logger, &test.Timeout)
+	stemcells2.ignoreConflict = true
+
+	cid2, err := stemcells2.CreateStemcell(defaultImagePath, defaultStemcellCloudProps)
+	if err != nil {
+		t.Fatalf("second CreateStemcell got unexpected error: %v", err)
+	}
+
+	if len(rec1.uploaded) != 1 || rec1.uploaded[0].ObjectName != cid1.AsString() || rec1.uploaded[0].BucketName != byoBucket {
+		t.Fatalf("first call uploaded %+v, expected single upload to %q/%q", rec1.uploaded, byoBucket, cid1.AsString())
+	}
+	if len(rec2.uploaded) != 1 || rec2.uploaded[0].ObjectName != cid2.AsString() || rec2.uploaded[0].BucketName != byoBucket {
+		t.Fatalf("second call uploaded %+v, expected single upload to %q/%q", rec2.uploaded, byoBucket, cid2.AsString())
+	}
+	if rec1.uploaded[0].ObjectName == rec2.uploaded[0].ObjectName {
+		t.Fatalf("same-version calls reused scratch object key %q", rec1.uploaded[0].ObjectName)
+	}
+
+	if len(rec1.deleted) != 1 || rec1.deleted[0].ObjectName != cid1.AsString() || rec1.deleted[0].BucketName != byoBucket {
+		t.Fatalf("first call deleted %+v, expected cleanup of %q/%q", rec1.deleted, byoBucket, cid1.AsString())
+	}
+	if len(rec2.deleted) != 1 || rec2.deleted[0].ObjectName != cid2.AsString() || rec2.deleted[0].BucketName != byoBucket {
+		t.Fatalf("second call deleted %+v, expected cleanup of %q/%q", rec2.deleted, byoBucket, cid2.AsString())
+	}
+	if !rec1.lastDeleteHasDeadline {
+		t.Fatal("expected DeleteObject cleanup context to have a deadline")
+	}
+}
+
+func TestCreateStemcell_DeletesScratchObjectAfterRollbackOnImportFailure(t *testing.T) {
+	var events []string
+	recStorage := &recordingStorage{
+		onDelete: func(opts *storage.DeleteOptions) {
+			events = append(events, "delete-object:"+opts.ObjectName)
+		},
+	}
+	imageSvc := &rollbackRecordingImageService{
+		importErr: errors.New("cannot import image"),
+		onDeleteImage: func(imageID string) {
+			events = append(events, "delete-image:"+imageID)
+		},
+		onDeleteImport: func(imageID string) {
+			events = append(events, "delete-import:"+imageID)
+		},
+	}
+
+	c := test.FakeClient()
+	stemcells := NewStemcells(c, projectID, recStorage, imageSvc, uuidGen, logger, &test.Timeout)
+	stemcells.ignoreConflict = true
+
+	_, err := stemcells.CreateStemcell(defaultImagePath, defaultStemcellCloudProps)
+	if err == nil {
+		t.Fatal("got nil, expected error")
+	}
+	if !strings.Contains(err.Error(), "cannot import image") {
+		t.Fatalf("got error %q, expected original import failure", err)
+	}
+
+	wantEvents := []string{
+		"delete-image:" + defaultStemcellID.AsString(),
+		"delete-import:" + defaultStemcellID.AsString(),
+		"delete-object:" + defaultStemcellID.AsString(),
+	}
+	if !slices.Equal(events, wantEvents) {
+		t.Fatalf("got cleanup order %v, expected %v", events, wantEvents)
+	}
+}
+
+func TestCreateStemcell_DoesNotDeleteScratchObjectOnUploadFailure(t *testing.T) {
+	recStorage := &recordingStorage{
+		uploadErr: errors.New("upload boom"),
+	}
+	c := test.FakeClient()
+	stemcells := NewStemcells(c, projectID, recStorage, &mockImageService{}, uuidGen, logger, &test.Timeout)
+	stemcells.ignoreConflict = true
+
+	_, err := stemcells.CreateStemcell(defaultImagePath, defaultStemcellCloudProps)
+	if err == nil {
+		t.Fatal("got nil, expected error")
+	}
+	if len(recStorage.deleted) != 0 {
+		t.Fatalf("expected no DeleteObject calls when upload fails, got %+v", recStorage.deleted)
+	}
+}
+
+func TestCreateStemcell_DeleteScratchObjectFailureDoesNotMaskResult(t *testing.T) {
+	t.Run("success path", func(t *testing.T) {
+		recStorage := &recordingStorage{
+			deleteErr: errors.New("s3 delete exploded"),
+		}
+		c := test.FakeClient()
+		stemcells := NewStemcells(c, projectID, recStorage, &mockImageService{}, uuidGen, logger, &test.Timeout)
+		stemcells.ignoreConflict = true
+
+		cid, err := stemcells.CreateStemcell(defaultImagePath, defaultStemcellCloudProps)
+		if err != nil {
+			t.Fatalf("expected nil error despite scratch cleanup failure, got: %v", err)
+		}
+		if cid.AsString() != defaultStemcellID.AsString() {
+			t.Fatalf("got CID %q, expected %q", cid.AsString(), defaultStemcellID.AsString())
+		}
+		if len(recStorage.deleted) != 1 {
+			t.Fatalf("expected 1 DeleteObject attempt, got %d", len(recStorage.deleted))
+		}
+	})
+
+	t.Run("import failure path", func(t *testing.T) {
+		recStorage := &recordingStorage{
+			deleteErr: errors.New("s3 delete exploded"),
+		}
+		imageSvc := &rollbackRecordingImageService{
+			importErr: errors.New("cannot import image"),
+		}
+		c := test.FakeClient()
+		stemcells := NewStemcells(c, projectID, recStorage, imageSvc, uuidGen, logger, &test.Timeout)
+		stemcells.ignoreConflict = true
+
+		_, err := stemcells.CreateStemcell(defaultImagePath, defaultStemcellCloudProps)
+		if err == nil {
+			t.Fatal("got nil, expected import error")
+		}
+		if !strings.Contains(err.Error(), "cannot import image") {
+			t.Fatalf("got error %q, expected original import error", err)
+		}
+		if strings.Contains(err.Error(), "s3 delete exploded") {
+			t.Fatalf("scratch cleanup error leaked into returned error: %q", err)
+		}
+	})
 }
 
 func TestParseOSVersion_Succeed(t *testing.T) {
@@ -635,10 +773,18 @@ func (s *SuccessStorage) UploadFromLocalPath(opts *storage.UploadOptions) error 
 	return nil
 }
 
+func (s *SuccessStorage) DeleteObject(ctx context.Context, opts *storage.DeleteOptions) error {
+	return nil
+}
+
 // A mock implementation of storage interface that always errors out with client setup error
 type StorageErrorClientSetup struct{}
 
 func (s *StorageErrorClientSetup) UploadFromLocalPath(opts *storage.UploadOptions) error {
+	return errors.New("failed to set up storage client")
+}
+
+func (s *StorageErrorClientSetup) DeleteObject(ctx context.Context, opts *storage.DeleteOptions) error {
 	return errors.New("failed to set up storage client")
 }
 
@@ -647,6 +793,37 @@ type StorageErrorUploader struct{}
 
 func (s *StorageErrorUploader) UploadFromLocalPath(opts *storage.UploadOptions) error {
 	return errors.New("failed to upload file to bucket")
+}
+
+func (s *StorageErrorUploader) DeleteObject(ctx context.Context, opts *storage.DeleteOptions) error {
+	return nil
+}
+
+type recordingStorage struct {
+	uploaded              []storage.UploadOptions
+	deleted               []storage.DeleteOptions
+	uploadErr             error
+	deleteErr             error
+	lastDeleteHasDeadline bool
+	onDelete              func(opts *storage.DeleteOptions)
+}
+
+func (s *recordingStorage) UploadFromLocalPath(opts *storage.UploadOptions) error {
+	if opts != nil {
+		s.uploaded = append(s.uploaded, *opts)
+	}
+	return s.uploadErr
+}
+
+func (s *recordingStorage) DeleteObject(ctx context.Context, opts *storage.DeleteOptions) error {
+	_, s.lastDeleteHasDeadline = ctx.Deadline()
+	if opts != nil {
+		s.deleted = append(s.deleted, *opts)
+	}
+	if s.onDelete != nil {
+		s.onDelete(opts)
+	}
+	return s.deleteErr
 }
 
 // A mock implementation of image service that always succeed
@@ -732,6 +909,8 @@ type rollbackRecordingImageService struct {
 	deleteErr      error
 	deletedImages  []string
 	deletedImports []string
+	onDeleteImage  func(imageID string)
+	onDeleteImport func(imageID string)
 }
 
 func (m *rollbackRecordingImageService) Get(_ context.Context, imageID string) (*vmv1.VirtualMachineImage, error) {
@@ -740,11 +919,17 @@ func (m *rollbackRecordingImageService) Get(_ context.Context, imageID string) (
 
 func (m *rollbackRecordingImageService) DeleteImage(_ context.Context, imageID string) error {
 	m.deletedImages = append(m.deletedImages, imageID)
+	if m.onDeleteImage != nil {
+		m.onDeleteImage(imageID)
+	}
 	return m.deleteErr
 }
 
 func (m *rollbackRecordingImageService) DeleteImageImport(_ context.Context, imageID string) error {
 	m.deletedImports = append(m.deletedImports, imageID)
+	if m.onDeleteImport != nil {
+		m.onDeleteImport(imageID)
+	}
 	return m.deleteErr
 }
 

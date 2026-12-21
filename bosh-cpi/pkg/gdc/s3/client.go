@@ -15,6 +15,7 @@
 package s3
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -85,7 +86,7 @@ type DeleteObjectOutput struct {
 
 type Client interface {
 	ListObjectsV2Pages(bucketFQN string) ([]string, error)
-	DeleteObject(input DeleteObjectInput) (*DeleteObjectOutput, error)
+	DeleteObject(ctx context.Context, input DeleteObjectInput) (*DeleteObjectOutput, error)
 	UploadObject(input UploadObjectInput) (*UploadObjectOutput, error)
 	GetObject(input GetObjectInput, opts ...GetObjectOption) (*GetObjectOutput, error)
 }
@@ -166,7 +167,10 @@ func (s3Client *s3Client) ListObjectsV2Pages(bucketFQN string) ([]string, error)
 	return objectKeys, nil
 }
 
-func (s3Client *s3Client) DeleteObject(input DeleteObjectInput) (*DeleteObjectOutput, error) {
+func (s3Client *s3Client) DeleteObject(ctx context.Context, input DeleteObjectInput) (*DeleteObjectOutput, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s3Input := &s3.DeleteObjectInput{
 		Bucket: &input.BucketFqn,
 		Key:    &input.ObjectKey,
@@ -175,17 +179,19 @@ func (s3Client *s3Client) DeleteObject(input DeleteObjectInput) (*DeleteObjectOu
 	if input.VersionId != nil {
 		s3Input.VersionId = input.VersionId
 	}
-	s3output, err := s3Client.s3API.DeleteObject(s3Input)
+	s3output, err := s3Client.s3API.DeleteObjectWithContext(ctx, s3Input)
 	if err != nil {
-		return nil, err
+		return nil, handleAWSError(err, input.ObjectKey)
 	}
 
 	output := &DeleteObjectOutput{}
-	if s3output.DeleteMarker != nil {
-		output.DeleteMarker = s3output.DeleteMarker
-	}
-	if s3output.VersionId != nil {
-		output.VersionId = s3output.VersionId
+	if s3output != nil {
+		if s3output.DeleteMarker != nil {
+			output.DeleteMarker = s3output.DeleteMarker
+		}
+		if s3output.VersionId != nil {
+			output.VersionId = s3output.VersionId
+		}
 	}
 
 	return output, nil

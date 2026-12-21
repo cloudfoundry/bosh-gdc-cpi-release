@@ -53,8 +53,11 @@ func sanitizeVersion(version string) string {
 	return strings.ReplaceAll(version, ".", "-")
 }
 
+const objectCleanupTimeout = 30 * time.Second
+
 type storageService interface {
 	UploadFromLocalPath(opts *storage.UploadOptions) error
+	DeleteObject(ctx context.Context, opts *storage.DeleteOptions) error
 }
 
 type imageService interface {
@@ -93,9 +96,9 @@ func NewStemcells(cloudClient client.Client, projectID string, storage storageSe
 
 // CreateStemcell only supports the import of stemcell image from the local path. The chosen version of stemcell needs to
 // be downloaded and stored in the working machine that invokes the CPI method.
-// Each call always creates a new, independently-owned VirtualMachineImage so that separate CPI instances
-// (e.g. create-env and the director) can safely delete their own stemcell without affecting the other.
-// The GCS object upload is idempotent (same version → same object name) to avoid redundant byte transfers.
+// Each call always creates a new, independently-owned VirtualMachineImage and uploads to a unique scratch object
+// keyed on the stemcell CID so that rebuilt or distinct same-version stemcells never reuse stale bytes, then deletes
+// the scratch object best-effort after import completes or fails.
 func (s *Stemcells) CreateStemcell(imagePath string, stemcellCloudProps apiv1.StemcellCloudProps) (apiv1.StemcellCID, error) {
 	if len(imagePath) == 0 {
 		return apiv1.StemcellCID{}, errors.New("must provide non-empty imagePath")
@@ -122,11 +125,23 @@ func (s *Stemcells) CreateStemcell(imagePath string, stemcellCloudProps apiv1.St
 		fmt.Sprintf("stemcell-%s-%s", sanitizeVersion(props.Version), stemcellUUID),
 	)
 
-	// Step 1: Upload Image to GDC Bucket, idempotent (skips re-upload if object already exists)
-	imageObjectName, err := s.uploadImageToBucket(imagePath, props)
+	// Step 1: Upload image to a unique per-call scratch object in the GDC bucket.
+	imageObjectName, err := s.uploadImageToBucket(imagePath, stemcellCID.AsString())
 	if err != nil {
 		return apiv1.StemcellCID{}, fmt.Errorf("upload stemcell image from local path %s: %w", imagePath, err)
 	}
+	// Best-effort cleanup of the scratch bucket object once import completes or fails
+	// (runs after importImage's rollbackImport on failure).
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), objectCleanupTimeout)
+		defer cancel()
+		if err := s.storage.DeleteObject(cleanupCtx, &storage.DeleteOptions{
+			ObjectName: imageObjectName,
+			BucketName: byoBucket,
+		}); err != nil {
+			s.logger.Warn("CreateStemcell", "best-effort cleanup of scratch object %q in bucket %q failed: %v", imageObjectName, byoBucket, err)
+		}
+	}()
 
 	// Step 2: Import as a new, uniquely-named VirtualMachineImage owned by this CPI call
 	ctx := context.Background()
@@ -267,16 +282,10 @@ func (s *Stemcells) rollbackImport(stemcellID string) {
 	}
 }
 
-// Upload stemcell image from local to S3 bucket in GDCH
-//
-// The object name is keyed on the stemcell version alone, so concurrent CPI
-// instances importing the same version share one upload rather than each paying
-// for a slow GDC transfer. This assumes a given version always means identical
-// bytes: a tarball rebuilt under an existing version will not be re-uploaded.
-func (s *Stemcells) uploadImageToBucket(imagePath string, props Property) (string, error) {
+// Upload stemcell image from local path to a unique per-call scratch object in the GDCH S3 bucket.
+func (s *Stemcells) uploadImageToBucket(imagePath string, imageObjectName string) (string, error) {
 	imageFileName := filepath.Base(imagePath)
 
-	imageObjectName := fmt.Sprintf("stemcell-raw-image-%s", props.Version)
 	uploadOpts := &storage.UploadOptions{
 		ObjectName: imageObjectName,
 		FilePath:   imagePath,

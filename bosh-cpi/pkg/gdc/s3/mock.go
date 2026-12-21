@@ -15,6 +15,7 @@
 package s3
 
 import (
+	"context"
 	"fmt"
 	"time"
 )
@@ -35,14 +36,14 @@ type MockBucket struct {
 
 type MockS3ClientConfig struct {
 	Buckets          map[string]*MockBucket
-	DeleteObjectFunc func(input DeleteObjectInput) (*DeleteObjectOutput, error)
+	DeleteObjectFunc func(ctx context.Context, input DeleteObjectInput) (*DeleteObjectOutput, error)
 }
 
 type mockClient struct {
 	buckets map[string]*MockBucket
 
 	// Assignable function field for customizing DeleteObject behavior
-	DeleteObjectFunc func(input DeleteObjectInput) (*DeleteObjectOutput, error)
+	DeleteObjectFunc func(ctx context.Context, input DeleteObjectInput) (*DeleteObjectOutput, error)
 }
 
 func (m *mockClient) ListObjectsV2Pages(bucketFQN string) ([]string, error) {
@@ -57,10 +58,10 @@ func (m *mockClient) ListObjectsV2Pages(bucketFQN string) ([]string, error) {
 	return objects, nil
 }
 
-func (m *mockClient) DeleteObject(input DeleteObjectInput) (*DeleteObjectOutput, error) {
+func (m *mockClient) DeleteObject(ctx context.Context, input DeleteObjectInput) (*DeleteObjectOutput, error) {
 	// Call the custom function if provided
 	if m.DeleteObjectFunc != nil {
-		return m.DeleteObjectFunc(input)
+		return m.DeleteObjectFunc(ctx, input)
 	}
 
 	bucket, ok := m.buckets[input.BucketFqn]
