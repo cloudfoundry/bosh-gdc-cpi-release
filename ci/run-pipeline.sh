@@ -302,6 +302,8 @@ trigger_and_monitor_pipeline() {
     fi
   }
 
+  local uploaded_failure_reports=" "
+
   # Uploads a scrubbed failing-step summary JSON and gzipped full step log to
   # gs://cfbosh-cicd-agent-status/concourse-failures/ without printing raw
   # Concourse logs to public GitHub Actions output.
@@ -312,6 +314,9 @@ trigger_and_monitor_pipeline() {
     local build_status="$4"
     local status_bucket="${CONCOURSE_STATUS_BUCKET:-gs://cfbosh-cicd-agent-status}"
     [[ -n "${build_id}" && "${build_id}" != "0" && "${build_id}" != "null" ]] || return 0
+    if [[ "${uploaded_failure_reports}" == *" ${job_name}:${build_id} "* ]]; then
+      return 0
+    fi
     command -v python3 >/dev/null 2>&1 || return 0
 
     ensure_concourse_connection || return 0
@@ -321,18 +326,18 @@ trigger_and_monitor_pipeline() {
     local run_tag="run_${GITHUB_RUN_NUMBER:-manual}_${job_name}_${build_name}"
     local gcs_prefix="${status_bucket}/concourse-failures/${run_tag}"
 
-    CONCOURSE_URL="${CONCOURSE_CLUSTER_URL}" \
-    FLY_TARGET_NAME="${FLY_TARGET}" \
-    BUILD_ID="${build_id}" \
-    BUILD_NAME="${build_name}" \
-    BUILD_STATUS="${build_status}" \
-    JOB_NAME="${job_name}" \
-    PIPELINE_NAME="${PIPELINE_NAME}" \
-    CPI_VERSION="${CPI_VERSION:-}" \
-    STEMCELL_VERSION="${STEMCELL_VERSION:-}" \
-    GCS_FULL_LOG_URI="${gcs_prefix}/step.log.gz" \
-    OUT_DIR="${out_dir}" \
-    python3 - <<'PYEOF' || return 0
+    if ! CONCOURSE_URL="${CONCOURSE_CLUSTER_URL}" \
+      FLY_TARGET_NAME="${FLY_TARGET}" \
+      BUILD_ID="${build_id}" \
+      BUILD_NAME="${build_name}" \
+      BUILD_STATUS="${build_status}" \
+      JOB_NAME="${job_name}" \
+      PIPELINE_NAME="${PIPELINE_NAME}" \
+      CPI_VERSION="${CPI_VERSION:-}" \
+      STEMCELL_VERSION="${STEMCELL_VERSION:-}" \
+      GCS_FULL_LOG_URI="${gcs_prefix}/step.log.gz" \
+      OUT_DIR="${out_dir}" \
+      python3 - <<'PYEOF' 2>/dev/null; then
 import gzip, json, os, re, urllib.request
 from datetime import datetime, timezone
 
@@ -371,8 +376,11 @@ plan = json.loads(fetch(f"/api/v1/builds/{bid}/plan"))
 step_names = {}
 def walk(node):
     if isinstance(node, dict):
-        if "id" in node and "task" in node and isinstance(node["task"], dict):
-            step_names[node["id"]] = node["task"].get("name", node["id"])
+        if "id" in node:
+            for key in ("task", "get", "put"):
+                if key in node and isinstance(node[key], dict):
+                    step_names[node["id"]] = node[key].get("name", node["id"])
+                    break
         for v in node.values():
             walk(v)
     elif isinstance(node, list):
@@ -380,30 +388,34 @@ def walk(node):
             walk(v)
 walk(plan.get("plan", plan))
 
-raw_events = fetch(f"/api/v1/builds/{bid}/events")
 logs_by_origin = {}
 failed_origins = []
 error_msgs = []
-for line in raw_events.splitlines():
-    if not line.startswith("data:"):
-        continue
-    try:
-        ev = json.loads(line[5:].strip())
-    except Exception:
-        continue
-    etype = ev.get("event")
-    data = ev.get("data") or {}
-    oid = (data.get("origin") or {}).get("id", "")
-    if etype == "log":
-        logs_by_origin.setdefault(oid, []).append(data.get("payload", ""))
-    elif etype == "finish-task":
-        if data.get("exit_status", 0) != 0 and oid:
-            failed_origins.append(oid)
-    elif etype == "error":
-        if oid:
-            failed_origins.append(oid)
-        if data.get("message"):
-            error_msgs.append(data["message"])
+req = urllib.request.Request(f"{base}/api/v1/builds/{bid}/events", headers=headers)
+with urllib.request.urlopen(req, timeout=60) as resp:
+    for raw_line in resp:
+        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+        if line == "event: end":
+            break
+        if not line.startswith("data:"):
+            continue
+        try:
+            ev = json.loads(line[5:].strip())
+        except Exception:
+            continue
+        etype = ev.get("event")
+        data = ev.get("data") or {}
+        oid = (data.get("origin") or {}).get("id", "")
+        if etype == "log":
+            logs_by_origin.setdefault(oid, []).append(data.get("payload", ""))
+        elif etype in ("finish-task", "finish-get", "finish-put"):
+            if data.get("exit_status", 0) != 0 and oid:
+                failed_origins.append(oid)
+        elif etype == "error":
+            if oid:
+                failed_origins.append(oid)
+            if data.get("message"):
+                error_msgs.append(data["message"])
 
 # Prefer non-cleanup failed step (skip restore-cloud-config ensure step).
 chosen_oid = ""
@@ -426,17 +438,27 @@ scrubbed = re.sub(
     "[REDACTED_PRIVATE_KEY]",
     raw_log,
 )
+# Also redact truncated or unclosed PEM private key blocks.
+scrubbed = re.sub(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*",
+    "[REDACTED_PRIVATE_KEY]",
+    scrubbed,
+)
 scrubbed = re.sub(r"\r+", "\n", scrubbed)
 redacted_lines = []
 secret_kv = re.compile(
-    r"(?i)(password|passwd|secret|token|private_key|client_secret|access_key|api_key)\s*[:=]"
+    r'(?i)("?(?:password|passwd|secret|token|private_key|client_secret|access_key|api_key)"?\s*[:=]).*'
 )
-token_pat = re.compile(r"(ya29\.[A-Za-z0-9._-]+|gh[pousr]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,})")
+token_pat = re.compile(
+    r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+"
+    r"|ya29\.[A-Za-z0-9._-]+"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+)
 for ln in scrubbed.splitlines():
-    if secret_kv.search(ln):
-        redacted_lines.append(secret_kv.sub(r"\1=[REDACTED]", ln)[:200])
-    else:
-        redacted_lines.append(token_pat.sub("[REDACTED_TOKEN]", ln))
+    ln = secret_kv.sub(r"\1 [REDACTED]", ln)
+    ln = token_pat.sub("[REDACTED_TOKEN]", ln)
+    redacted_lines.append(ln)
 
 full_text = "\n".join(redacted_lines) + "\n"
 out_dir = os.environ["OUT_DIR"]
@@ -467,11 +489,19 @@ summary = {
 with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as f:
     json.dump(summary, f, indent=2)
 PYEOF
+      echo "[WARN] Failed to extract Concourse failure report for ${job_name} #${build_name}; continuing."
+      rm -rf "${out_dir}"
+      return 0
+    fi
 
     if [[ -f "${out_dir}/summary.json" && -f "${out_dir}/step.log.gz" ]]; then
-      gcloud storage cp "${out_dir}/summary.json" "${gcs_prefix}/summary.json" >/dev/null 2>&1 || true
-      gcloud storage cp "${out_dir}/step.log.gz" "${gcs_prefix}/step.log.gz" >/dev/null 2>&1 || true
-      echo "[INFO] Uploaded scrubbed Concourse failure report to ${gcs_prefix}/summary.json"
+      if gcloud storage cp "${out_dir}/summary.json" "${gcs_prefix}/summary.json" >/dev/null 2>&1 \
+        && gcloud storage cp "${out_dir}/step.log.gz" "${gcs_prefix}/step.log.gz" >/dev/null 2>&1; then
+        uploaded_failure_reports="${uploaded_failure_reports}${job_name}:${build_id} "
+        echo "[INFO] Uploaded scrubbed Concourse failure report to ${gcs_prefix}/summary.json"
+      else
+        echo "[WARN] Failed to upload Concourse failure report for ${job_name} #${build_name} to ${gcs_prefix}."
+      fi
     fi
     rm -rf "${out_dir}"
   }
@@ -634,6 +664,9 @@ PYEOF
           failed_job_name="$(echo "${cur_jobs_json}" | jq -r --argjson base "${baseline_max_build_id}" '.[] | select(.name != "report-orphaned-vms" and (.paused | not) and ((.finished_build.id // 0) > $base) and (.finished_build.status == "failed" or .finished_build.status == "errored")) | .name' | head -n 1 || true)"
           failed_job_desc="$(echo "${cur_jobs_json}" | jq -r --argjson base "${baseline_max_build_id}" '.[] | select(.name != "report-orphaned-vms" and (.paused | not) and ((.finished_build.id // 0) > $base) and (.finished_build.status == "failed" or .finished_build.status == "errored" or .finished_build.status == "aborted")) | "\(.name) #\(.finished_build.name) (\(.finished_build.status))"' | head -n 1 || true)"
           if [[ -n "${failed_job_name}" && "${retried_jobs}" != *" ${failed_job_name} "* ]]; then
+            local r_bname r_bid r_bstat
+            IFS=: read -r r_bname r_bid r_bstat <<<"$(echo "${cur_jobs_json}" | jq -r --arg j "${failed_job_name}" '.[] | select(.name == $j and .finished_build != null) | "\(.finished_build.name):\(.finished_build.id):\(.finished_build.status)"' | head -n 1 || true)"
+            [[ -n "${r_bid:-}" ]] && upload_concourse_failure_report "${failed_job_name}" "${r_bname}" "${r_bid}" "${r_bstat}" || true
             retried_jobs="${retried_jobs}${failed_job_name} "
             idle_polls=0
             echo "[WARN] Concourse job '${failed_job_desc}' failed; re-triggering '${PIPELINE_NAME}/${failed_job_name}' once..."
@@ -643,9 +676,11 @@ PYEOF
             continue
           fi
           if [[ -n "${failed_job_desc}" ]]; then
-            local f_job_only f_bname f_bid f_bstat
-            IFS=: read -r f_job_only f_bname f_bid f_bstat <<<"$(echo "${cur_jobs_json}" | jq -r --argjson base "${baseline_max_build_id}" '.[] | select(.name != "report-orphaned-vms" and (.paused | not) and ((.finished_build.id // 0) > $base) and (.finished_build.status == "failed" or .finished_build.status == "errored" or .finished_build.status == "aborted")) | "\(.name):\(.finished_build.name):\(.finished_build.id):\(.finished_build.status)"' | head -n 1 || true)"
-            [[ -n "${f_bid:-}" ]] && upload_concourse_failure_report "${f_job_only}" "${f_bname}" "${f_bid}" "${f_bstat}" || true
+            local failed_entries f_job_only f_bname f_bid f_bstat
+            failed_entries="$(echo "${cur_jobs_json}" | jq -r --argjson base "${baseline_max_build_id}" '.[] | select(.name != "report-orphaned-vms" and (.paused | not) and ((.finished_build.id // 0) > $base) and (.finished_build.status == "failed" or .finished_build.status == "errored" or .finished_build.status == "aborted")) | "\(.name):\(.finished_build.name):\(.finished_build.id):\(.finished_build.status)"' || true)"
+            while IFS=: read -r f_job_only f_bname f_bid f_bstat; do
+              [[ -n "${f_bid:-}" ]] && upload_concourse_failure_report "${f_job_only}" "${f_bname}" "${f_bid}" "${f_bstat}" || true
+            done <<<"${failed_entries}"
             echo "[ERROR] Concourse pipeline halted before '${WAIT_JOB}' completed; failed job: ${failed_job_desc}" >&2
             exit 1
           fi
