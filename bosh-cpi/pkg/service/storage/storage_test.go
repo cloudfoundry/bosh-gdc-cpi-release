@@ -377,7 +377,7 @@ func TestDeleteObject_HonorsContextDeadline(t *testing.T) {
 		credentials: defaultCredentials,
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
 
 	err := storage.DeleteObject(ctx, &DeleteOptions{

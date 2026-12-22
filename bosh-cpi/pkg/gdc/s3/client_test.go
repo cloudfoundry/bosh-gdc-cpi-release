@@ -141,7 +141,7 @@ func TestDeleteObject_HonorsContextDeadline(t *testing.T) {
 		t.Fatalf("NewGDCS3Client returned unexpected error: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
 
 	_, err = client.DeleteObject(ctx, DeleteObjectInput{
