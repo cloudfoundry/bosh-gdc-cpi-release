@@ -181,7 +181,7 @@ func (s3Client *s3Client) DeleteObject(ctx context.Context, input DeleteObjectIn
 	}
 	s3output, err := s3Client.s3API.DeleteObjectWithContext(ctx, s3Input)
 	if err != nil {
-		return nil, handleAWSError(err, input.ObjectKey)
+		return nil, handleAWSError(err, input.BucketFqn)
 	}
 
 	output := &DeleteObjectOutput{}

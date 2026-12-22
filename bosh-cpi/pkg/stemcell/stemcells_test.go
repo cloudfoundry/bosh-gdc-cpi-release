@@ -637,7 +637,7 @@ func TestCreateStemcell_DeletesScratchObjectAfterRollbackOnImportFailure(t *test
 	}
 }
 
-func TestCreateStemcell_DoesNotDeleteScratchObjectOnUploadFailure(t *testing.T) {
+func TestCreateStemcell_DeletesScratchObjectOnUploadFailure(t *testing.T) {
 	recStorage := &recordingStorage{
 		uploadErr: errors.New("upload boom"),
 	}
@@ -649,8 +649,14 @@ func TestCreateStemcell_DoesNotDeleteScratchObjectOnUploadFailure(t *testing.T) 
 	if err == nil {
 		t.Fatal("got nil, expected error")
 	}
-	if len(recStorage.deleted) != 0 {
-		t.Fatalf("expected no DeleteObject calls when upload fails, got %+v", recStorage.deleted)
+	if !strings.Contains(err.Error(), "upload boom") {
+		t.Fatalf("got error %q, expected upload error", err)
+	}
+	if len(recStorage.deleted) != 1 || recStorage.deleted[0].ObjectName != defaultStemcellID.AsString() || recStorage.deleted[0].BucketName != byoBucket {
+		t.Fatalf("expected 1 DeleteObject cleanup call for %q/%q when upload fails, got %+v", byoBucket, defaultStemcellID.AsString(), recStorage.deleted)
+	}
+	if !recStorage.lastDeleteHasDeadline {
+		t.Fatal("expected DeleteObject cleanup context to have a deadline")
 	}
 }
 
@@ -672,6 +678,30 @@ func TestCreateStemcell_DeleteScratchObjectFailureDoesNotMaskResult(t *testing.T
 		}
 		if len(recStorage.deleted) != 1 {
 			t.Fatalf("expected 1 DeleteObject attempt, got %d", len(recStorage.deleted))
+		}
+	})
+
+	t.Run("upload failure path", func(t *testing.T) {
+		recStorage := &recordingStorage{
+			uploadErr: errors.New("upload boom"),
+			deleteErr: errors.New("s3 delete exploded"),
+		}
+		c := test.FakeClient()
+		stemcells := NewStemcells(c, projectID, recStorage, &mockImageService{}, uuidGen, logger, &test.Timeout)
+		stemcells.ignoreConflict = true
+
+		_, err := stemcells.CreateStemcell(defaultImagePath, defaultStemcellCloudProps)
+		if err == nil {
+			t.Fatal("got nil, expected upload error")
+		}
+		if !strings.Contains(err.Error(), "upload boom") {
+			t.Fatalf("got error %q, expected original upload error", err)
+		}
+		if strings.Contains(err.Error(), "s3 delete exploded") {
+			t.Fatalf("scratch cleanup error leaked into returned error: %q", err)
+		}
+		if len(recStorage.deleted) != 1 || recStorage.deleted[0].ObjectName != defaultStemcellID.AsString() || recStorage.deleted[0].BucketName != byoBucket {
+			t.Fatalf("expected 1 DeleteObject attempt for %q/%q, got %+v", byoBucket, defaultStemcellID.AsString(), recStorage.deleted)
 		}
 	})
 

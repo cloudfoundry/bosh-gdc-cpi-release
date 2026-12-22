@@ -19,6 +19,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -121,6 +122,9 @@ func TestDeleteObject_MapsAWSError(t *testing.T) {
 	})
 	if !errors.Is(err, ErrorS3AccessDenied) {
 		t.Fatalf("expected ErrorS3AccessDenied, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "test-bucket-fqn") || strings.Contains(err.Error(), "stemcell-key") {
+		t.Fatalf("expected error to reference bucket FQN rather than object key, got: %v", err)
 	}
 }
 

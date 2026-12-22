@@ -125,13 +125,11 @@ func (s *Stemcells) CreateStemcell(imagePath string, stemcellCloudProps apiv1.St
 		fmt.Sprintf("stemcell-%s-%s", sanitizeVersion(props.Version), stemcellUUID),
 	)
 
-	// Step 1: Upload image to a unique per-call scratch object in the GDC bucket.
-	imageObjectName, err := s.uploadImageToBucket(imagePath, stemcellCID.AsString())
-	if err != nil {
-		return apiv1.StemcellCID{}, fmt.Errorf("upload stemcell image from local path %s: %w", imagePath, err)
-	}
+	imageObjectName := stemcellCID.AsString()
 	// Best-effort cleanup of the scratch bucket object once import completes or fails
-	// (runs after importImage's rollbackImport on failure).
+	// (runs after importImage's rollbackImport on failure). Registered before the upload
+	// because a failed upload (e.g. dropped CompleteMultipartUpload response) can still
+	// leave the object in the bucket.
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), objectCleanupTimeout)
 		defer cancel()
@@ -142,6 +140,11 @@ func (s *Stemcells) CreateStemcell(imagePath string, stemcellCloudProps apiv1.St
 			s.logger.Warn("CreateStemcell", "best-effort cleanup of scratch object %q in bucket %q failed: %v", imageObjectName, byoBucket, err)
 		}
 	}()
+
+	// Step 1: Upload image to a unique per-call scratch object in the GDC bucket.
+	if _, err := s.uploadImageToBucket(imagePath, imageObjectName); err != nil {
+		return apiv1.StemcellCID{}, fmt.Errorf("upload stemcell image from local path %s: %w", imagePath, err)
+	}
 
 	// Step 2: Import as a new, uniquely-named VirtualMachineImage owned by this CPI call
 	ctx := context.Background()
