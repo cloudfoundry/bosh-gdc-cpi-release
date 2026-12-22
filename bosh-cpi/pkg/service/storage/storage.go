@@ -22,11 +22,8 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"regexp"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws/awserr"
-	awss3 "github.com/aws/aws-sdk-go/service/s3"
 	cfboshlog "github.com/cloudfoundry/bosh-gdc-cpi-release/bosh-cpi/pkg/logger"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -37,8 +34,7 @@ import (
 )
 
 const (
-	s3TimeoutInSeconds               = 100
-	gdcCustomErrCodeNoSuchKeyPattern = `object .* does not exist`
+	s3TimeoutInSeconds = 100
 )
 
 type Storage struct {
@@ -57,11 +53,11 @@ type UploadOptions struct {
 	BucketName string
 }
 
-type checkObjectExistenceOptions struct {
-	// name of the object after being uploaded to object storage
-	objectName string
-	// GDCH storage client
-	storageClient *storageClient
+type DeleteOptions struct {
+	// name of the object in object storage
+	ObjectName string
+	// object storage bucket name
+	BucketName string
 }
 
 type storageClient struct {
@@ -69,6 +65,8 @@ type storageClient struct {
 	S3Client s3.Client
 	// object storage bucket object
 	Bucket *objectv1.Bucket
+	// transport owned by this client so callers can close idle connections
+	transport *http.Transport
 }
 
 type credentials struct {
@@ -114,9 +112,12 @@ func NewGDCStorage(
 
 // Upload local file as object to specified GDCH object storage bucket.
 func (s *Storage) UploadFromLocalPath(opts *UploadOptions) error {
-	client, err := s.getS3ClientOnBucket(opts.BucketName)
+	sc, err := s.getS3ClientOnBucket(context.Background(), opts.BucketName)
 	if err != nil {
 		return fmt.Errorf("unable to set up S3 client: %w", err)
+	}
+	if sc.transport != nil {
+		defer sc.transport.CloseIdleConnections()
 	}
 
 	file, err := os.Open(opts.FilePath)
@@ -125,64 +126,40 @@ func (s *Storage) UploadFromLocalPath(opts *UploadOptions) error {
 	}
 	defer file.Close()
 
-	objectExists, err := s.doesObjectExistInBucket(
-		&checkObjectExistenceOptions{
-			objectName:    opts.ObjectName,
-			storageClient: client,
-		},
-	)
-	if err != nil {
-		return err
-	}
-	if objectExists {
-		s.logger.Info("UploadFromLocalPath", "object %q already exists in bucket %q, skip re-uploading", opts.ObjectName, opts.BucketName)
-		return nil
-	}
-
 	input := s3.UploadObjectInput{
-		BucketFqn: client.Bucket.Status.FullyQualifiedName,
+		BucketFqn: sc.Bucket.Status.FullyQualifiedName,
 		Key:       opts.ObjectName,
 		Reader:    file,
 	}
 
-	if _, err := client.S3Client.UploadObject(input); err != nil {
+	if _, err := sc.S3Client.UploadObject(input); err != nil {
 		return fmt.Errorf("unable to upload source file at %q to bucket: %w", opts.FilePath, err)
 	}
 	return nil
 }
 
-// Check if object already exists in bucket
-func (s *Storage) doesObjectExistInBucket(opts *checkObjectExistenceOptions) (bool, error) {
-	storageClient := opts.storageClient
-	input := s3.GetObjectInput{
-		BucketFqn: storageClient.Bucket.Status.FullyQualifiedName,
-		ObjectKey: opts.objectName,
+// DeleteObject removes an object from the specified GDCH object storage bucket.
+func (s *Storage) DeleteObject(ctx context.Context, opts *DeleteOptions) error {
+	sc, err := s.getS3ClientOnBucket(ctx, opts.BucketName)
+	if err != nil {
+		return fmt.Errorf("unable to set up S3 client: %w", err)
 	}
-	if _, err := storageClient.S3Client.GetObject(input); err != nil {
-		re := regexp.MustCompile(gdcCustomErrCodeNoSuchKeyPattern)
-		if re.MatchString(err.Error()) {
-			return false, nil
-		}
-
-		// In GDCH releases 1.14.3+, the obj storage team
-		// overrides AWS error codes, so the below `if` block
-		// works only on releases prior to 1.14.3.
-		// The previous `if` block is enough for GDCH versions 1.14.3+
-		if aerr, ok := err.(awserr.Error); ok {
-			if aerr.Code() == awss3.ErrCodeNoSuchKey {
-				return false, nil
-			}
-		}
-
-		return true, fmt.Errorf("unable to check object existence: %w", err)
+	if sc.transport != nil {
+		defer sc.transport.CloseIdleConnections()
 	}
 
-	return true, nil
+	input := s3.DeleteObjectInput{
+		BucketFqn: sc.Bucket.Status.FullyQualifiedName,
+		ObjectKey: opts.ObjectName,
+	}
+	if _, err := sc.S3Client.DeleteObject(ctx, input); err != nil {
+		return fmt.Errorf("delete object %q from bucket %q: %w", opts.ObjectName, opts.BucketName, err)
+	}
+	return nil
 }
 
 // Get S3 client for certain object storage bucket.
-func (s *Storage) getS3ClientOnBucket(bucketName string) (*storageClient, error) {
-	ctx := context.Background()
+func (s *Storage) getS3ClientOnBucket(ctx context.Context, bucketName string) (*storageClient, error) {
 	bucket := &objectv1.Bucket{}
 	if err := s.client.Get(ctx, client.ObjectKey{Name: bucketName, Namespace: s.projectID}, bucket); err != nil {
 		return nil, fmt.Errorf("get object storage bucket %q: %w", bucketName, err)
@@ -212,7 +189,8 @@ func (s *Storage) getS3ClientOnBucket(bucketName string) (*storageClient, error)
 	}
 
 	return &storageClient{
-		S3Client: s3Client,
-		Bucket:   bucket,
+		S3Client:  s3Client,
+		Bucket:    bucket,
+		transport: tr,
 	}, nil
 }
