@@ -15,7 +15,10 @@
 package storage
 
 import (
+	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,8 +27,6 @@ import (
 
 	cfboshlog "github.com/cloudfoundry/bosh-gdc-cpi-release/bosh-cpi/pkg/logger"
 	boshlog "github.com/cloudfoundry/bosh-utils/logger"
-
-	"github.com/cloudfoundry/bosh-gdc-cpi-release/bosh-cpi/pkg/gdc/s3"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -139,7 +140,7 @@ func TestGetS3ClientOnBucket_Fail_GetBucket(t *testing.T) {
 		credentials: defaultCredentials,
 	}
 
-	_, err := storage.getS3ClientOnBucket(defaultBucketName)
+	_, err := storage.getS3ClientOnBucket(context.Background(), defaultBucketName)
 	if err == nil {
 		t.Fatalf("got nil, expected error %v", err)
 	}
@@ -159,7 +160,7 @@ func TestGetS3ClientOnBucket_Succeed(t *testing.T) {
 		credentials: defaultCredentials,
 	}
 
-	_, err := storage.getS3ClientOnBucket(defaultBucketName)
+	_, err := storage.getS3ClientOnBucket(context.Background(), defaultBucketName)
 	if err != nil {
 		t.Fatalf("got unexpected error %v", err)
 	}
@@ -267,105 +268,132 @@ func TestUploadFromLocalPath_Fail_UploadOptions(t *testing.T) {
 	}
 }
 
-func TestCheckObjectExistsInBucket_Succeed(t *testing.T) {
-	c := test.FakeClient(defaultSecret, defaultByoBucket)
-	storage, err := NewGDCStorage(c, logger, defaultProject, defaultServiceAccount, defaultEncodedTLSCerts, defaultS3Credentials)
+func TestDeleteObject_Succeed(t *testing.T) {
+	var gotMethod, gotPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	bucket := createBucket(defaultBucketName, server.URL, defaultRegion, objectv1.BucketReady)
+	c := test.FakeClient(defaultSecret, bucket)
+	storage := &Storage{
+		client:      c,
+		logger:      logger,
+		projectID:   defaultProject,
+		credentials: defaultCredentials,
+	}
+
+	err := storage.DeleteObject(context.Background(), &DeleteOptions{
+		ObjectName: defaultImageName,
+		BucketName: defaultBucketName,
+	})
 	if err != nil {
 		t.Fatalf("got unexpected error: %v", err)
 	}
-
-	lastModified := time.Now()
-	testCases := map[string]struct {
-		expectedExistence bool
-		buckets           map[string]*s3.MockBucket
-	}{
-		"object exists in bucket": {
-			expectedExistence: true,
-			buckets: map[string]*s3.MockBucket{
-				defaultBucketFQN: {
-					Objects: map[string]*s3.MockObject{
-						defaultImageName: {
-							Versions: []*s3.MockObjectVersion{
-								{
-									Data:         []byte("data"),
-									IsLatest:     true,
-									LastModified: &lastModified,
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-		"object does not exists in bucket": {
-			expectedExistence: false,
-			buckets: map[string]*s3.MockBucket{
-				defaultBucketFQN: {},
-			},
-		},
+	if gotMethod != http.MethodDelete {
+		t.Fatalf("got HTTP method %q, expected %q", gotMethod, http.MethodDelete)
 	}
-
-	for id, tc := range testCases {
-		t.Run(id, func(t *testing.T) {
-			storageClient := &storageClient{
-				S3Client: s3.CreateMockS3Client(
-					s3.MockS3ClientConfig{
-						Buckets: tc.buckets,
-					},
-				),
-				Bucket: defaultBucket,
-			}
-
-			exists, err := storage.doesObjectExistInBucket(
-				&checkObjectExistenceOptions{
-					objectName:    defaultImageName,
-					storageClient: storageClient,
-				},
-			)
-			if err != nil {
-				t.Fatalf("got unexpected error: %v", err)
-			}
-
-			expectedExistence := tc.expectedExistence
-			if exists != expectedExistence {
-				t.Fatalf("check object existence, got %t, expected %t", exists, expectedExistence)
-			}
-		})
+	wantPath := fmt.Sprintf("/%s/%s", defaultBucketFQN, defaultImageName)
+	if gotPath != wantPath {
+		t.Fatalf("got HTTP path %q, expected %q", gotPath, wantPath)
 	}
 }
 
-func TestCheckObjectExistsInBucket_Fail_InvalidObjectName(t *testing.T) {
-	c := test.FakeClient(defaultSecret, defaultByoBucket)
-	storage, err := NewGDCStorage(c, logger, defaultProject, defaultServiceAccount, defaultEncodedTLSCerts, defaultS3Credentials)
-	if err != nil {
-		t.Fatalf("got unexpected error: %v", err)
+func TestDeleteObject_Fail_GetBucket(t *testing.T) {
+	c := test.FakeInvalidClient()
+	storage := &Storage{
+		client:      c,
+		logger:      logger,
+		projectID:   defaultProject,
+		credentials: defaultCredentials,
 	}
 
-	storageClient := &storageClient{
-		S3Client: s3.CreateMockS3Client(
-			s3.MockS3ClientConfig{
-				Buckets: map[string]*s3.MockBucket{
-					defaultBucketFQN: {},
-				},
-			},
-		),
-		Bucket: defaultBucket,
-	}
-
-	_, err = storage.doesObjectExistInBucket(
-		&checkObjectExistenceOptions{
-			objectName:    "",
-			storageClient: storageClient,
-		},
-	)
+	err := storage.DeleteObject(context.Background(), &DeleteOptions{
+		ObjectName: defaultImageName,
+		BucketName: defaultBucketName,
+	})
 	if err == nil {
 		t.Fatal("got nil, expected error")
 	}
+	expectedErr := "unable to set up S3 client"
+	if !strings.Contains(err.Error(), expectedErr) {
+		t.Fatalf("got error %q, expected %q", err.Error(), expectedErr)
+	}
+}
 
-	expectedErr := "object key must be non-empty"
-	gotError := err.Error()
-	if !strings.Contains(gotError, expectedErr) {
-		t.Fatalf("got error %v', expected error %v", gotError, expectedErr)
+func TestDeleteObject_Fail_S3Error(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>`))
+	}))
+	defer server.Close()
+
+	bucket := createBucket(defaultBucketName, server.URL, defaultRegion, objectv1.BucketReady)
+	c := test.FakeClient(defaultSecret, bucket)
+	storage := &Storage{
+		client:      c,
+		logger:      logger,
+		projectID:   defaultProject,
+		credentials: defaultCredentials,
+	}
+
+	err := storage.DeleteObject(context.Background(), &DeleteOptions{
+		ObjectName: defaultImageName,
+		BucketName: defaultBucketName,
+	})
+	if err == nil {
+		t.Fatal("got nil, expected error")
+	}
+	expectedErr := fmt.Sprintf("delete object %q from bucket %q", defaultImageName, defaultBucketName)
+	if !strings.Contains(err.Error(), expectedErr) {
+		t.Fatalf("got error %q, expected %q", err.Error(), expectedErr)
+	}
+	if !strings.Contains(err.Error(), "AccessDenied") {
+		t.Fatalf("got error %q, expected AccessDenied", err.Error())
+	}
+}
+
+func TestDeleteObject_HonorsContextDeadline(t *testing.T) {
+	reqReceived := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case reqReceived <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	bucket := createBucket(defaultBucketName, server.URL, defaultRegion, objectv1.BucketReady)
+	c := test.FakeClient(defaultSecret, bucket)
+	storage := &Storage{
+		client:      c,
+		logger:      logger,
+		projectID:   defaultProject,
+		credentials: defaultCredentials,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+
+	err := storage.DeleteObject(ctx, &DeleteOptions{
+		ObjectName: defaultImageName,
+		BucketName: defaultBucketName,
+	})
+	if err == nil {
+		t.Fatal("got nil, expected context deadline error")
+	}
+	select {
+	case <-reqReceived:
+	default:
+		t.Fatalf("expected DELETE request to reach test server before deadline, got error: %v", err)
+	}
+	if !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Fatalf("got error %q, expected context deadline exceeded", err.Error())
 	}
 }
 
